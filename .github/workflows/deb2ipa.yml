@@ -1,0 +1,132 @@
+name: deb2ipa
+
+on:
+  schedule:
+    - cron: "17 3 * * *"   # daily 03:17 UTC (12:17 JST): stable channel
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: "Kodi channel (ignored when deb_url is set)"
+        type: choice
+        options: [stable, nightly, monthly]
+        default: stable
+      branch:
+        description: "nightly only: master / Piers / Omega ..."
+        type: string
+        default: master
+      pre:
+        description: "stable only: also allow beta / rc"
+        type: boolean
+        default: false
+      deb_url:
+        description: "Optional: convert this .deb URL instead of the latest Kodi"
+        type: string
+        default: ""
+      release:
+        description: "Publish the .ipa as a GitHub Release (off = 7-day artifact only)"
+        type: boolean
+        default: true
+      force:
+        description: "Rebuild even if the Release already exists (replaces its .ipa)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write   # create tags / Releases
+
+concurrency:
+  group: deb2ipa
+  cancel-in-progress: false
+
+jobs:
+  convert:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      # schedule runs have no inputs: fall back to the defaults
+      CHANNEL: ${{ inputs.channel || 'stable' }}
+      BRANCH: ${{ inputs.branch || 'master' }}
+      PRE: ${{ inputs.pre && 'true' || 'false' }}
+      DEB_URL: ${{ inputs.deb_url }}
+      RELEASE: ${{ github.event_name == 'schedule' && 'true' || (inputs.release && 'true' || 'false') }}
+      FORCE: ${{ inputs.force && 'true' || 'false' }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Find the build
+        id: find
+        run: |
+          set -euo pipefail
+          args=(--resolve --channel "$CHANNEL")
+          [ -n "$DEB_URL" ] && args+=("$DEB_URL")
+          [ "$CHANNEL" = nightly ] && args+=(--branch "$BRANCH")
+          [ "$PRE" = true ] && args+=(--pre)
+          python3 deb2ipa.py "${args[@]}" > resolve.txt
+          cat resolve.txt | tee -a "$GITHUB_OUTPUT"
+          tag="$(sed -n 's/^tag=//p' resolve.txt)"
+          exists=false
+          if [ "$RELEASE" = true ] && gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            exists=true
+          fi
+          echo "exists=$exists" >> "$GITHUB_OUTPUT"
+          if [ "$exists" = true ] && [ "$FORCE" != true ]; then
+            echo "Release $tag already exists: nothing to do." | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Download and convert
+        id: conv
+        if: steps.find.outputs.exists != 'true' || env.FORCE == 'true'
+        env:
+          URL: ${{ steps.find.outputs.url }}
+          NAME: ${{ steps.find.outputs.name }}
+          TAG: ${{ steps.find.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          case "$NAME" in *.deb) ;; *) NAME="input.deb" ;; esac
+          curl -fsSL --retry 3 -o "out/$NAME" "$URL"
+          python3 deb2ipa.py "out/$NAME" --out out
+          ipa="out/Kodi-$TAG.ipa"    # plain name: no "~" in Release asset names
+          mv out/*.ipa "$ipa"
+          sha="$(sha256sum "$ipa" | cut -d' ' -f1)"
+          echo "ipa=$ipa" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          {
+            echo "### $(basename "$ipa")"
+            echo ""
+            echo "- source: $URL"
+            echo "- size: $(du -h "$ipa" | cut -f1)"
+            echo "- sha256: \`$sha\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish Release
+        if: steps.conv.outcome == 'success' && env.RELEASE == 'true'
+        env:
+          TAG: ${{ steps.find.outputs.tag }}
+          PRERELEASE: ${{ steps.find.outputs.prerelease }}
+          URL: ${{ steps.find.outputs.url }}
+          IPA: ${{ steps.conv.outputs.ipa }}
+          SHA: ${{ steps.conv.outputs.sha }}
+          EXISTS: ${{ steps.find.outputs.exists }}
+        run: |
+          set -euo pipefail
+          if [ "$EXISTS" = true ]; then
+            gh release upload "$TAG" "$IPA" --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            flags=()
+            [ "$PRERELEASE" = true ] && flags+=(--prerelease)
+            gh release create "$TAG" "$IPA" --repo "$GITHUB_REPOSITORY" \
+              --title "Kodi $TAG (iOS)" \
+              --notes "$(printf 'Converted from %s\n\nsha256: `%s`\n' "$URL" "$SHA")" \
+              "${flags[@]}"
+          fi
+          echo "- release: https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v7
+        if: steps.conv.outcome == 'success' && env.RELEASE != 'true'
+        with:
+          path: ${{ steps.conv.outputs.ipa }}
+          archive: false        # download the .ipa itself, not a zip around it
+          retention-days: 7
+          if-no-files-found: error
